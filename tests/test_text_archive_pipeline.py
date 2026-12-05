@@ -1219,7 +1219,9 @@ def test_publisher_does_not_claim_an_item_imported_after_build(
 
     def build_verified_catalog(*args: Any, **kwargs: Any) -> dict[str, Any]:
         builds.append(kwargs.get("verified_only"))
-        return original_build(*args, **kwargs)
+        tree = original_build(*args, **kwargs)
+        assert tree["object_plan"].stat().st_size == 0
+        return tree
 
     def plan_then_import(db: sqlite3.Connection, output_root: Path, lane: str) -> Path:
         plan = original_plan(db, output_root, lane)

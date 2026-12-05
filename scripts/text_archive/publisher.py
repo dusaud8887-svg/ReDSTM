@@ -363,6 +363,7 @@ def build_publish_tree(
         kind: output_root / f".publish-{lane}-{kind}.jsonl"
         for kind in ("items", "objects", "indexes")
     }
+    plan_objects = not verified_only or verify_objects
     db = _connect(db_path)
     try:
         if lane == "novel" and not verified_only:
@@ -653,17 +654,20 @@ def build_publish_tree(
                 (lane,),
             ):
                 _plan_write(item_plan, row["identity"], row["content_sha256"])
-            for row in db.execute(
-                "SELECT i.content_sha256,i.bytes,i.object_key "
-                "FROM text_archive_items i LEFT JOIN text_archive_publish_attempts a "
-                "ON a.key='published/'||i.object_key WHERE i.lane=? "
-                "GROUP BY i.content_sha256,i.bytes,i.object_key "
-                "ORDER BY COALESCE(a.attempted_at,0),MIN(i.imported_at),i.content_sha256",
-                (lane,),
-            ):
-                digest = row["content_sha256"]
-                target_key = f"published/objects/sha256/{digest[:2]}/{digest}.md"
-                _plan_write(object_plan, target_key, digest, row["object_key"], str(row["bytes"]))
+            if plan_objects:
+                for row in db.execute(
+                    "SELECT i.content_sha256,i.bytes,i.object_key "
+                    "FROM text_archive_items i LEFT JOIN text_archive_publish_attempts a "
+                    "ON a.key='published/'||i.object_key WHERE i.lane=? "
+                    "GROUP BY i.content_sha256,i.bytes,i.object_key "
+                    "ORDER BY COALESCE(a.attempted_at,0),MIN(i.imported_at),i.content_sha256",
+                    (lane,),
+                ):
+                    digest = row["content_sha256"]
+                    target_key = f"published/objects/sha256/{digest[:2]}/{digest}.md"
+                    _plan_write(
+                        object_plan, target_key, digest, row["object_key"], str(row["bytes"])
+                    )
             for stream in (item_plan, object_plan, index_plan):
                 stream.flush()
                 os.fsync(stream.fileno())
