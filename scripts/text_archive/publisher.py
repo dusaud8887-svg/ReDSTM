@@ -327,9 +327,7 @@ def _backfill_novel_text_hashes(db: sqlite3.Connection, object_root: Path) -> No
         ).fetchall():
             body = (object_root / str(row["object_key"])).read_bytes()
             if hashlib.sha256(body).hexdigest() != row["content_sha256"]:
-                raise ValueError(
-                    f"local content object failed verification: {row['identity']}"
-                )
+                raise ValueError(f"local content object failed verification: {row['identity']}")
             digest = novel_text_sha256(body)
             db.execute(
                 "UPDATE text_archive_items SET text_sha256=? WHERE identity=?",
@@ -1436,9 +1434,7 @@ def _availability_or_defer(
         return {"status": "deferred", "error": f"{type(exc).__name__}: {exc}"[:300]}
 
 
-def _plan_pending_bodies(
-    db: sqlite3.Connection, output_root: Path, lane: str
-) -> Path:
+def _plan_pending_bodies(db: sqlite3.Connection, output_root: Path, lane: str) -> Path:
     """Spool only bodies missing readback, without building an unpublished catalog."""
     output_root.mkdir(parents=True, exist_ok=True)
     path = output_root / f".publish-{lane}-pending.jsonl"
@@ -1602,8 +1598,13 @@ def publish_lane(
         # verified entries remain visible while new arrivals or failed bodies wait for retry.
         try:
             tree = build_publish_tree(
-                db_path, object_root, build_root, lane, headroom=headroom, verified_only=True,
-                verify_objects=False
+                db_path,
+                object_root,
+                build_root,
+                lane,
+                headroom=headroom,
+                verified_only=True,
+                verify_objects=False,
             )
         except ValueError as exc:
             if str(exc) != "no_publishable_items":
