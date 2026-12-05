@@ -1214,17 +1214,15 @@ def test_publisher_does_not_claim_an_item_imported_after_build(
     objects = tmp_path / "objects"
     importer.import_batch(inbox, batch_id, db_path, objects, inbox / "receipts")
     original_build = publisher.build_publish_tree
+    original_plan = publisher._plan_pending_bodies
+    builds = []
 
-    def build_then_import(
-        db_path_arg: Path,
-        object_root: Path,
-        output_root: Path,
-        lane: str,
-        **_kwargs: Any,
-    ) -> dict[str, Any]:
-        tree = original_build(db_path_arg, object_root, output_root, lane, **_kwargs)
-        if _kwargs.get("verified_only"):
-            return tree
+    def build_verified_catalog(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        builds.append(kwargs.get("verified_only"))
+        return original_build(*args, **kwargs)
+
+    def plan_then_import(db: sqlite3.Connection, output_root: Path, lane: str) -> Path:
+        plan = original_plan(db, output_root, lane)
         with sqlite3.connect(db_path) as db:
             db.execute(
                 """INSERT INTO text_archive_items(
@@ -1236,9 +1234,10 @@ def test_publisher_does_not_claim_an_item_imported_after_build(
                           'objects/late.md','novel:toki:63670','late','now')""",
                 ("f" * 64,),
             )
-        return tree
+        return plan
 
-    monkeypatch.setattr(publisher, "build_publish_tree", build_then_import)
+    monkeypatch.setattr(publisher, "build_publish_tree", build_verified_catalog)
+    monkeypatch.setattr(publisher, "_plan_pending_bodies", plan_then_import)
     remote: dict[str, bytes] = {}
 
     def rclone(argv: list[str], **_kwargs: object) -> subprocess.CompletedProcess[bytes]:
@@ -1253,6 +1252,7 @@ def test_publisher_does_not_claim_an_item_imported_after_build(
     publisher.publish_lane(
         db_path, objects, tmp_path / "build", inbox / "receipts", "novel", runner=rclone
     )
+    assert builds == [True]
     with sqlite3.connect(db_path) as db:
         assert (
             db.execute(
