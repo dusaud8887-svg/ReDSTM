@@ -318,6 +318,33 @@ def _arcalive_works(rows: list[dict[str, Any]]) -> list[tuple[dict[str, Any], di
     return sorted(works, key=lambda pair: (pair[0]["title"], pair[0]["work_id"]))
 
 
+def _backfill_novel_text_hashes(db: sqlite3.Connection, object_root: Path) -> None:
+    with db:
+        for row in db.execute(
+            """SELECT identity,source_site,source_work_id,source_chapter_id,
+                      content_sha256,object_key FROM text_archive_items
+               WHERE lane='novel' AND text_sha256 IS NULL"""
+        ).fetchall():
+            body = (object_root / str(row["object_key"])).read_bytes()
+            if hashlib.sha256(body).hexdigest() != row["content_sha256"]:
+                raise ValueError(f"local content object failed verification: {row['identity']}")
+            digest = novel_text_sha256(body)
+            db.execute(
+                "UPDATE text_archive_items SET text_sha256=? WHERE identity=?",
+                (digest, row["identity"]),
+            )
+            db.execute(
+                """UPDATE text_novel_chapters SET text_sha256=?
+                   WHERE site=? AND source_work_id=? AND source_chapter_id=?""",
+                (
+                    digest,
+                    row["source_site"],
+                    row["source_work_id"],
+                    row["source_chapter_id"],
+                ),
+            )
+
+
 def build_publish_tree(
     db_path: Path,
     object_root: Path,
@@ -339,32 +366,7 @@ def build_publish_tree(
     db = _connect(db_path)
     try:
         if lane == "novel" and not verified_only:
-            with db:
-                for row in db.execute(
-                    """SELECT identity,source_site,source_work_id,source_chapter_id,
-                              content_sha256,object_key FROM text_archive_items
-                       WHERE lane='novel' AND text_sha256 IS NULL"""
-                ).fetchall():
-                    body = (object_root / str(row["object_key"])).read_bytes()
-                    if hashlib.sha256(body).hexdigest() != row["content_sha256"]:
-                        raise ValueError(
-                            f"local content object failed verification: {row['identity']}"
-                        )
-                    digest = novel_text_sha256(body)
-                    db.execute(
-                        "UPDATE text_archive_items SET text_sha256=? WHERE identity=?",
-                        (digest, row["identity"]),
-                    )
-                    db.execute(
-                        """UPDATE text_novel_chapters SET text_sha256=?
-                           WHERE site=? AND source_work_id=? AND source_chapter_id=?""",
-                        (
-                            digest,
-                            row["source_site"],
-                            row["source_work_id"],
-                            row["source_chapter_id"],
-                        ),
-                    )
+            _backfill_novel_text_hashes(db, object_root)
         if verified_only:
             # Shadow only reads on this connection; the durable importer state is untouched.
             verified = (
@@ -903,6 +905,7 @@ def _publish_object_batch(
                     str(checksums),
                     "--files-from-raw",
                     str(selection),
+                    "--no-traverse",
                     "--checkers",
                     "2",
                     "--buffer-size",
@@ -1089,6 +1092,7 @@ def _prune_lane(
                     f"{remote}/published",
                     "--files-from-raw",
                     str(selection),
+                    "--no-traverse",
                     "--checkers",
                     "2",
                     "--contimeout",
@@ -1430,6 +1434,30 @@ def _availability_or_defer(
         return {"status": "deferred", "error": f"{type(exc).__name__}: {exc}"[:300]}
 
 
+def _plan_pending_bodies(db: sqlite3.Connection, output_root: Path, lane: str) -> Path:
+    """Spool only bodies missing readback, without building an unpublished catalog."""
+    output_root.mkdir(parents=True, exist_ok=True)
+    path = output_root / f".publish-{lane}-pending.jsonl"
+    with path.open("w", encoding="utf-8", newline="\n") as plan:
+        for row in db.execute(
+            """SELECT i.content_sha256,i.bytes,i.object_key
+               FROM text_archive_items i
+               LEFT JOIN text_archive_publish_attempts a ON a.key='published/'||i.object_key
+               WHERE i.lane=? AND NOT EXISTS (
+                   SELECT 1 FROM text_archive_publications p
+                   WHERE p.key='published/'||i.object_key AND p.sha256=i.content_sha256)
+               GROUP BY i.content_sha256,i.bytes,i.object_key
+               ORDER BY COALESCE(a.attempted_at,0),MIN(i.imported_at),i.content_sha256""",
+            (lane,),
+        ):
+            digest = row["content_sha256"]
+            target_key = f"published/objects/sha256/{digest[:2]}/{digest}.md"
+            if row["object_key"] != target_key.removeprefix("published/"):
+                raise ValueError(f"local content object is not content-addressed: {digest}")
+            _plan_write(plan, target_key, digest, row["object_key"], str(row["bytes"]))
+    return path
+
+
 def publish_lane(
     db_path: Path,
     object_root: Path,
@@ -1503,11 +1531,12 @@ def publish_lane(
                         db_path, receipts_root, headroom
                     )
                 return result
-    tree = build_publish_tree(
-        db_path, object_root, build_root, lane, headroom=headroom, verify_objects=False
-    )
     db = _connect(db_path)
     try:
+        if lane == "novel":
+            with _window():
+                _backfill_novel_text_hashes(db, object_root)
+        pending_plan = _plan_pending_bodies(db, build_root, lane)
         pending_objects: list[tuple[str, str]] = []
         pending_bytes = 0
         started = time.monotonic()
@@ -1534,7 +1563,7 @@ def publish_lane(
                         )
                 pending_objects.clear()
 
-        for key, digest, _, size in _plan_rows(Path(tree["object_plan"])):
+        for key, digest, _, size in _plan_rows(pending_plan):
             if _published_hash(db, key) != digest:
                 try:
                     retry = db.execute(
@@ -1569,7 +1598,13 @@ def publish_lane(
         # verified entries remain visible while new arrivals or failed bodies wait for retry.
         try:
             tree = build_publish_tree(
-                db_path, object_root, build_root, lane, headroom=headroom, verified_only=True
+                db_path,
+                object_root,
+                build_root,
+                lane,
+                headroom=headroom,
+                verified_only=True,
+                verify_objects=False,
             )
         except ValueError as exc:
             if str(exc) != "no_publishable_items":
@@ -1635,8 +1670,8 @@ def publish_lane(
                         "INSERT INTO text_archive_publications"
                         "(key,sha256,verified_at) VALUES(?,?,?) "
                         "ON CONFLICT(key) DO UPDATE SET sha256=excluded.sha256, "
-                        "verified_at=CASE WHEN text_archive_publications.sha256<>excluded.sha256 "
-                        "THEN excluded.verified_at ELSE text_archive_publications.verified_at END",
+                        "verified_at=excluded.verified_at "
+                        "WHERE text_archive_publications.sha256<>excluded.sha256",
                         (f"item:{identity}", content_sha256, now),
                     )
     finally:
